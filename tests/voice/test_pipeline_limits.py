@@ -442,3 +442,97 @@ async def test_close_and_cancel_stop_synthesis(cancel_reader: bool) -> None:
         await asyncio.wait_for(stream.aclose(), 5)
         result.text_generation_task.cancel()
         await asyncio.gather(result.text_generation_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_single_segment_pauses_streaming_when_unread_bytes_hit_limit() -> None:
+    chunks_to_emit = [pcm16_samples([i, i]) for i in range(1, 9)]  # 8 x 4 bytes = 32 bytes
+
+    class MultiChunkTTS(ScriptedTTSModel):
+        def __init__(self) -> None:
+            super().__init__([chunks_to_emit])
+            self.yielded = 0
+
+        async def run(self, text: str, settings: TTSModelSettings) -> AsyncIterator[bytes]:
+            for chunk in chunks_to_emit:
+                self.yielded += 1
+                yield chunk
+
+    tts = MultiChunkTTS()
+    result = await pipeline(
+        ScriptedVoiceWorkflow([["long paragraph"]]),
+        tts,
+        max_concurrent_tts_calls=1,
+        max_buffered_audio_bytes=8,
+    ).run(audio())
+    assert result.text_generation_task is not None
+    try:
+        # Let the producer start, emit up to the byte threshold, and hit backpressure.
+        for _ in range(8):
+            await checkpoint()
+        # With max_buffered_audio_bytes=8 and 4-byte chunks, only chunks 1 and 2 are buffered;
+        # chunk 3 may have been pulled from the iterator and paused before buffering.
+        assert tts.yielded <= 3, f"expected backpressure to pause stream, got {tts.yielded}/8"
+        assert result._synthesis_gate is not None
+        assert result._synthesis_gate._unread_bytes <= 8
+
+        events, chunks = await asyncio.wait_for(extract_events(result), 5)
+        assert events == ["turn_started", *["audio"] * 8, "turn_ended", "session_ended"]
+        assert b"".join(chunks) == b"".join(chunks_to_emit)
+    finally:
+        result.text_generation_task.cancel()
+        await asyncio.gather(result.text_generation_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_segments_apply_backpressure_without_head_of_line_deadlock() -> None:
+    seg0_release = asyncio.Event()
+    seg0_started = asyncio.Event()
+    seg1_chunks = [pcm16_samples([10 + i]) for i in range(6)]  # 6 x 2 bytes = 12 bytes
+    seg0_chunks = [pcm16_samples([1]), pcm16_samples([2])]  # 2 x 2 bytes = 4 bytes
+
+    class TwoSegmentTTS(ScriptedTTSModel):
+        def __init__(self) -> None:
+            super().__init__([seg0_chunks, seg1_chunks])
+            self.call_idx = 0
+            self.seg1_yielded = 0
+
+        async def run(self, text: str, settings: TTSModelSettings) -> AsyncIterator[bytes]:
+            idx = self.call_idx
+            self.call_idx += 1
+            if idx == 0:
+                seg0_started.set()
+                await seg0_release.wait()
+                for chunk in seg0_chunks:
+                    yield chunk
+            else:
+                for chunk in seg1_chunks:
+                    self.seg1_yielded += 1
+                    yield chunk
+
+    tts = TwoSegmentTTS()
+    result = await pipeline(
+        ScriptedVoiceWorkflow([["first", "second"]]),
+        tts,
+        max_concurrent_tts_calls=2,
+        max_buffered_audio_bytes=4,
+    ).run(audio())
+    assert result.text_generation_task is not None
+    try:
+        await asyncio.wait_for(seg0_started.wait(), 5)
+        for _ in range(8):
+            await checkpoint()
+        # Non-head segment 1 must pause once unread audio reaches max_buffered_audio_bytes=4.
+        assert tts.seg1_yielded <= 3, (
+            f"expected non-head segment backpressure, got {tts.seg1_yielded}/6"
+        )
+        # Releasing head segment 0 must deliver all audio in order without deadlocking.
+        consumer = asyncio.create_task(extract_events(result))
+        seg0_release.set()
+        events, chunks = await asyncio.wait_for(consumer, 5)
+        assert events == ["turn_started", *["audio"] * 8, "turn_ended", "session_ended"]
+        assert b"".join(chunks) == b"".join([*seg0_chunks, *seg1_chunks])
+    finally:
+        seg0_release.set()
+        result.text_generation_task.cancel()
+        await asyncio.gather(result.text_generation_task, return_exceptions=True)
