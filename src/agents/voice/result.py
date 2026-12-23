@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from ..exceptions import UserError
@@ -32,15 +32,43 @@ def _audio_to_base64(audio_data: list[bytes]) -> str:
 
 
 class _SynthesisGate:
-    """Limit new segments without blocking audio or terminal events from active calls."""
+    """Limit new segments and active chunk buffering without blocking terminal delivery."""
 
     def __init__(self, max_active: int, max_bytes: int | None) -> None:
         self._max_active = max_active
         self._max_bytes = max_bytes
         self._active = 0
         self._unread_bytes = 0
+        self._ready_bytes = 0
+        self._active_queue: asyncio.Queue[VoiceStreamEvent | None] | None = None
+        self._queued_by_segment: dict[asyncio.Queue[VoiceStreamEvent | None], int] = {}
         self._changed = asyncio.Event()
         self.error: BaseException | None = None
+
+    def fail(self, error: BaseException) -> None:
+        if self.error is None:
+            self.error = error
+        self._changed.set()
+
+    def activate(self, local_queue: asyncio.Queue[VoiceStreamEvent | None]) -> None:
+        self._active_queue = local_queue
+        if self._max_bytes is not None:
+            moved = self._queued_by_segment.pop(local_queue, 0)
+            if moved:
+                self._ready_bytes += moved
+                self._changed.set()
+
+    def deactivate(self, local_queue: asyncio.Queue[VoiceStreamEvent | None]) -> None:
+        if self._active_queue is local_queue:
+            self._active_queue = None
+            if self._max_bytes is not None:
+                self._changed.set()
+
+    def is_active_queue(self, local_queue: asyncio.Queue[VoiceStreamEvent | None]) -> bool:
+        return self._active_queue is local_queue
+
+    def has_active_queue(self) -> bool:
+        return self._active_queue is not None
 
     async def acquire(self) -> None:
         # Only the workflow producer reserves slots. Reserve before creating a task.
@@ -49,6 +77,29 @@ class _SynthesisGate:
                 self._max_bytes is None or self._unread_bytes < self._max_bytes
             ):
                 self._active += 1
+                return
+            self._changed.clear()
+            await self._changed.wait()
+        raise self.error
+
+    async def wait_for_buffer_space(
+        self,
+        local_queue: asyncio.Queue[VoiceStreamEvent | None],
+        is_head: Callable[[], bool],
+    ) -> None:
+        if self._max_bytes is None:
+            return
+        while self.error is None:
+            if self._unread_bytes < self._max_bytes:
+                return
+            # Let the head segment emit only while neither `self._queue` nor its own
+            # `local_queue` already holds unread audio for `stream()`, preventing both
+            # head-of-line deadlock and synchronous multi-chunk over-buffering.
+            if (
+                self._ready_bytes == 0
+                and self._queued_by_segment.get(local_queue, 0) == 0
+                and is_head()
+            ):
                 return
             self._changed.clear()
             await self._changed.wait()
@@ -64,13 +115,26 @@ class _SynthesisGate:
         self._active -= 1
         self._changed.set()
 
-    def buffered(self, data: npt.NDArray[Any]) -> None:
+    def buffered(
+        self,
+        data: npt.NDArray[Any],
+        local_queue: asyncio.Queue[VoiceStreamEvent | None] | None = None,
+    ) -> None:
         if self._max_bytes is not None:
-            self._unread_bytes += data.nbytes
+            nbytes = data.nbytes
+            self._unread_bytes += nbytes
+            if local_queue is None or local_queue is self._active_queue:
+                self._ready_bytes += nbytes
+            else:
+                self._queued_by_segment[local_queue] = (
+                    self._queued_by_segment.get(local_queue, 0) + nbytes
+                )
 
     def consumed(self, data: npt.NDArray[Any]) -> None:
         if self._max_bytes is not None:
-            self._unread_bytes -= data.nbytes
+            nbytes = data.nbytes
+            self._unread_bytes -= nbytes
+            self._ready_bytes = max(0, self._ready_bytes - nbytes)
             self._changed.set()
 
 
@@ -195,12 +259,28 @@ class StreamedAudioResult:
         else:
             raise UserError("Invalid output dtype")
 
-    def _audio_event(self, pcm: bytes) -> VoiceStreamEventAudio:
+    def _is_head_segment(self, local_queue: asyncio.Queue[VoiceStreamEvent | None]) -> bool:
+        gate = self._synthesis_gate
+        if gate is None:
+            return True
+        if gate.is_active_queue(local_queue):
+            return True
+        return (
+            not gate.has_active_queue()
+            and len(self._ordered_tasks) > 0
+            and self._ordered_tasks[0] is local_queue
+        )
+
+    def _audio_event(
+        self,
+        pcm: bytes,
+        local_queue: asyncio.Queue[VoiceStreamEvent | None] | None = None,
+    ) -> VoiceStreamEventAudio:
         data = self._transform_audio_buffer([pcm], self.tts_settings.dtype)
         if self.tts_settings.transform_data is not None:
             data = self.tts_settings.transform_data(data)
         if self._synthesis_gate is not None:
-            self._synthesis_gate.buffered(data)
+            self._synthesis_gate.buffered(data, local_queue)
         return VoiceStreamEventAudio(data=data)
 
     async def _stream_audio(
@@ -236,6 +316,11 @@ class StreamedAudioResult:
                         tts_span.span_data.first_content_at = time_iso()
 
                     if chunk:
+                        if self._synthesis_gate is not None:
+                            await self._synthesis_gate.wait_for_buffer_space(
+                                local_queue,
+                                lambda: self._is_head_segment(local_queue),
+                            )
                         buffer.append(chunk)
                         if self._voice_pipeline_config.trace_include_sensitive_audio_data:
                             # Only read back to populate the span output, so retaining it when
@@ -250,7 +335,7 @@ class StreamedAudioResult:
                                 pending_byte = b""
 
                             if combined:
-                                await local_queue.put(self._audio_event(combined))
+                                await local_queue.put(self._audio_event(combined, local_queue))
                             buffer = []
                 if buffer:
                     combined = pending_byte + b"".join(buffer)
@@ -258,7 +343,7 @@ class StreamedAudioResult:
                     combined = pending_byte
 
                 if combined:
-                    await local_queue.put(self._audio_event(combined))
+                    await local_queue.put(self._audio_event(combined, local_queue))
 
                 if self._voice_pipeline_config.trace_include_sensitive_audio_data:
                     tts_span.span_data.output = _audio_to_base64(full_audio_data)
@@ -271,8 +356,8 @@ class StreamedAudioResult:
                     await local_queue.put(None)  # Signal completion for this segment
             except (Exception, asyncio.CancelledError) as e:
                 # A different segment can free capacity before this task's done callback.
-                if self._synthesis_gate is not None and self._synthesis_gate.error is None:
-                    self._synthesis_gate.error = e
+                if self._synthesis_gate is not None:
+                    self._synthesis_gate.fail(e)
                 if isinstance(e, asyncio.CancelledError):
                     raise
                 tts_span.set_error(
@@ -366,8 +451,8 @@ class StreamedAudioResult:
     async def _cancel(self, reason: asyncio.CancelledError) -> None:
         """Cancel synthesis while preserving ordered terminal delivery."""
         # Cancelling the remaining calls must not replace the producer's cancellation reason.
-        if self._synthesis_gate is not None and self._synthesis_gate.error is None:
-            self._synthesis_gate.error = reason
+        if self._synthesis_gate is not None:
+            self._synthesis_gate.fail(reason)
         self._completed_session = True
         self._dispatcher_event.set()
 
@@ -416,19 +501,25 @@ class StreamedAudioResult:
                     await self._dispatcher_event.wait()
                 continue
             local_queue = self._ordered_tasks.popleft()
-            while True:
-                chunk = await local_queue.get()
-                if chunk is None:
-                    break
-                await self._queue.put(chunk)
-                if isinstance(chunk, VoiceStreamEventLifecycle):
-                    local_queue.task_done()
-                    if chunk.event == "turn_ended":
-                        self._finish_turn()
+            if self._synthesis_gate is not None:
+                self._synthesis_gate.activate(local_queue)
+            try:
+                while True:
+                    chunk = await local_queue.get()
+                    if chunk is None:
                         break
-                    if chunk.event == "session_ended":
-                        self._terminal_event_enqueued = True
-                        return
+                    await self._queue.put(chunk)
+                    if isinstance(chunk, VoiceStreamEventLifecycle):
+                        local_queue.task_done()
+                        if chunk.event == "turn_ended":
+                            self._finish_turn()
+                            break
+                        if chunk.event == "session_ended":
+                            self._terminal_event_enqueued = True
+                            return
+            finally:
+                if self._synthesis_gate is not None:
+                    self._synthesis_gate.deactivate(local_queue)
         await self._queue.put(VoiceStreamEventLifecycle(event="session_ended"))
         self._terminal_event_enqueued = True
 
